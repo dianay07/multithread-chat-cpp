@@ -65,6 +65,25 @@ C++ 멀티스레드 TCP 채팅 서버/클라이언트 — 게임 클라이언트
 
 ---
 
+## Step 2 실행 화면
+
+**서버 — 다중 클라이언트 동시 접속 및 메시지 수신**
+
+![[Step2] Server Test](%5BStep2%5D%20Server%20Test.png)
+
+- 두 클라이언트가 순서대로 접속 → 각각 `Thread started for 127.0.0.1` 로그 출력
+- 클라이언트 1과 2가 번갈아 메시지를 전송해도 서버가 동시에 처리 (`[RECV from 127.0.0.1]`)
+
+**클라이언트 — 두 클라이언트 연속 메시지 전송**
+
+![[Step2] Two Client Test](%5BStep2%5D%20Two%20Client%20Test.png)
+
+- 상단: Client 1 콘솔 — `Client 1 Test 1`, `Client 1 Test 3` 연속 전송
+- 하단: Client 2 콘솔 — `Client 2 Test 2`, `Client 2 Test 4` 연속 전송
+- `quit` 입력 전까지 메시지 전송 가능 (recv 별도 스레드 분리)
+
+---
+
 ## 트러블슈팅
 
 ### `'wsaData': 선언되지 않은 식별자입니다` (C2065)
@@ -82,6 +101,33 @@ warning C4819: 현재 코드 페이지(949)에서 표시할 수 없는 문자가
 
 ```xml
 <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+```
+
+### 클라이언트에서 메시지를 한 번만 보낼 수 있는 문제
+
+**증상**: 첫 번째 메시지 전송 후 다음 입력을 받지 못하고 프로그램이 멈추는 것처럼 보임.
+
+**원인**: `send()` 직후 `recv()`를 같은 루프에서 호출하면 서버의 에코 응답이 올 때까지 블로킹된다. 이 때문에 두 번째 입력 대기로 돌아가지 못함.
+
+```cpp
+// 문제 코드 — send 후 recv가 블로킹되어 루프가 멈춤
+send(sock, ...);
+recv(sock, ...);  // 에코 올 때까지 여기서 블로킹
+// → 이 줄에 도달하지 못함
+std::getline(std::cin, line);
+```
+
+**해결**: `recv()`를 `recvLoop()` 함수로 분리해 별도 스레드에서 실행. 메인 스레드는 `send()`만 담당하므로 블로킹 없이 즉시 다음 입력 대기로 복귀.
+
+```cpp
+// client.cpp
+std::thread t(recvLoop, sock);
+t.detach();
+
+while (gRunning) {
+    std::getline(std::cin, line);
+    send(sock, ...);  // recv 대기 없이 바로 다음 입력으로
+}
 ```
 
 ---

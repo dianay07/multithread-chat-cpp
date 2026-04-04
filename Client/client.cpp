@@ -3,12 +3,40 @@
 #include <ws2tcpip.h>
 #include <iostream>
 #include <string>
+#include <thread>
+#include <atomic>
 
 #pragma comment(lib, "ws2_32.lib")
 
 constexpr int  PORT        = 9000;
 constexpr char SERVER_IP[] = "127.0.0.1";  // 로컬호스트 (루프백 주소)
 constexpr int  BUFFER_SIZE = 1024;
+
+// 연결 상태 플래그 — send 루프와 recv 스레드가 공유
+std::atomic<bool> gRunning{ true };
+
+// ──────────────────────────────────────────────────────────────────────────
+//  recvLoop
+//  별도 스레드에서 실행되며 서버로부터 오는 메세지를 계속 수신해 출력.
+//  recv()는 블로킹 호출이므로 메인 스레드(send)와 분리해야
+//  send 직후 즉시 다음 입력 대기로 돌아갈 수 있다.
+// ──────────────────────────────────────────────────────────────────────────
+void recvLoop(SOCKET sock)
+{
+    char buf[BUFFER_SIZE]{};
+    while (gRunning)
+    {
+        int recvLen = recv(sock, buf, BUFFER_SIZE - 1, 0);
+        if (recvLen <= 0)
+        {
+            std::cout << "[CLIENT] Server closed connection.\n";
+            gRunning = false;
+            break;
+        }
+        buf[recvLen] = '\0';
+        std::cout << "[ECHO] " << buf;
+    }
+}
 
 int main()
 {
@@ -29,14 +57,9 @@ int main()
         return 1;
     }
 
-
-    // 3. connect()
-    //    3-way handshake를 통해 서버와 TCP 연결을=
-    //      Client → Server : SYN
-    //      Server → Client : SYN-ACK
-    //      Client → Server : ACK
-    //    연결이 완료되기 전까지 이 호출에서 블로킹
-    //    연결 성공 후 send()/recv()로 데이터를 교환
+    // connect()
+    //    3-way handshake를 통해 서버와 TCP 연결을 맺는다.
+    //    연결이 완료되기 전까지 이 호출에서 블로킹.
     sockaddr_in serverAddr{};
     serverAddr.sin_family = AF_INET;
     serverAddr.sin_port   = htons(static_cast<u_short>(PORT));
@@ -52,20 +75,21 @@ int main()
     std::cout << "[CLIENT] Connected to " << SERVER_IP << ":" << PORT << "\n";
     std::cout << "[CLIENT] Type a message and press Enter. Type 'quit' to exit.\n\n";
 
-    // 4. 입력 -> send() -> recv() 루프
-    //    표준 입력(stdin)에서 한 줄을 읽어 서버로 전송하고
-    //    서버의 에코 응답을 수신해 출력
-    //
-    //    send()는 데이터를 송신 버퍼에 넣고 반환
-    //    실제 전송은 OS TCP 스택이 담당
-    char        buf[BUFFER_SIZE]{};
-    std::string line;
+    // recv를 별도 스레드로 분리
+    //    메인 스레드는 send만 담당 → send 후 즉시 다음 입력 대기 가능
+    //    recv 스레드는 서버에서 오는 메세지를 계속 수신해 출력
+    std::thread t(recvLoop, sock);
+    t.detach();
 
-    while (true)
+    // 입력 -> send 루프
+    //    표준 입력에서 한 줄을 읽어 서버로 전송.
+    //    recv는 별도 스레드가 처리하므로 이 루프는 블로킹 없이 반복된다.
+    std::string line;
+    while (gRunning)
     {
-        std::cout << "> ";
+        std::cout << "> Input Message :  ";
         if (!std::getline(std::cin, line))
-            break;  // EOF (Ctrl+Z)
+            return 0;  // EOF (Ctrl+Z)
 
         if (line == "quit")
             break;
@@ -76,19 +100,9 @@ int main()
         // 개행 문자를 포함해 전송 (서버 출력 형식 맞춤)
         line += "\n";
         send(sock, line.c_str(), static_cast<int>(line.size()), 0);
-
-        // 서버 에코 응답 수신
-        int recvLen = recv(sock, buf, BUFFER_SIZE - 1, 0);
-        if (recvLen <= 0)
-        {
-            std::cout << "[CLIENT] Server closed connection.\n";
-            break;
-        }
-        buf[recvLen] = '\0';
-        std::cout << "[ECHO] " << buf;
     }
 
-    // 5. 정리
+    // 정리
     closesocket(sock);
     WSACleanup();
     std::cout << "[CLIENT] Disconnected.\n";
