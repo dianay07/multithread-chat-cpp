@@ -84,6 +84,19 @@ C++ 멀티스레드 TCP 채팅 서버/클라이언트 — 게임 클라이언트
 
 ---
 
+## Step 4 실행 화면
+
+**서버 + 클라이언트 3개 — JOIN / CHAT / LEAVE / ERROR 전체 시나리오**
+
+![[Step4]](%5BStep4%5D.png)
+
+- 좌상 (서버): 두 클라이언트 접속 확인, `'AD Carry' joined`, `'Support' joined`, `'AD Carry' disconnected` 로그
+- 우상 (AD Carry): 접속 후 `[MSG] Support has joined.` 수신, 메시지 송수신, `[LEAVE] Support has left.` 수신
+- 좌하 (Support): 접속 후 채팅 송수신, quit 후 정상 종료
+- 우하 (Client 3): 이미 접속 중인 `AD Carry` 와 동일 닉네임 입력 → `[ERROR] Nickname 'AD Carry' is already in use.` 출력 후 자동 종료
+
+---
+
 ## 트러블슈팅
 
 ### `'wsaData': 선언되지 않은 식별자입니다` (C2065)
@@ -138,6 +151,8 @@ while (gRunning) {
 multithread-chat-cpp/
 ├── multithread-chat-cpp.sln
 ├── README.md
+├── Common/
+│   └── packet.h
 ├── Server/
 │   ├── Server.vcxproj
 │   └── server.cpp

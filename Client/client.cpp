@@ -6,41 +6,74 @@
 #include <thread>
 #include <atomic>
 
+#include "../Common/packet.h"
+
 #pragma comment(lib, "ws2_32.lib")
 
 constexpr int  PORT        = 9000;
-constexpr char SERVER_IP[] = "127.0.0.1";  // 로컬호스트 (루프백 주소)
-constexpr int  BUFFER_SIZE = 1024;
+constexpr char SERVER_IP[] = "127.0.0.1";
 
 // 연결 상태 플래그 — send 루프와 recv 스레드가 공유
 std::atomic<bool> gRunning{ true };
 
 // ──────────────────────────────────────────────────────────────────────────
 //  recvLoop
-//  별도 스레드에서 실행되며 서버로부터 오는 메세지를 계속 수신해 출력.
-//  recv()는 블로킹 호출이므로 메인 스레드(send)와 분리해야
-//  send 직후 즉시 다음 입력 대기로 돌아갈 수 있다.
+//  별도 스레드에서 실행되며 서버로부터 오는 패킷을 계속 수신해 출력.
+//
+//  [Step 4] 2-pass recv 패턴 적용
+//    1) recvAll(헤더 4 bytes) → 패킷 타입과 바디 길이 파악
+//    2) recvAll(바디 length bytes) → 실제 내용 수신
+//    이후 PacketType에 따라 출력 형식을 분기한다.
 // ──────────────────────────────────────────────────────────────────────────
 void recvLoop(SOCKET sock)
 {
-    char buf[BUFFER_SIZE]{};
+    char hdrBuf[HEADER_SIZE]{};
+
     while (gRunning)
     {
-        int recvLen = recv(sock, buf, BUFFER_SIZE - 1, 0);
-        if (recvLen <= 0)
+        // 1) 헤더 수신
+        if (!recvAll(sock, hdrBuf, HEADER_SIZE))
         {
-            std::cout << "[CLIENT] Server closed connection.\n";
+            if (gRunning)
+                std::cout << "\n[CLIENT] Server closed connection.\n";
             gRunning = false;
             break;
         }
-        buf[recvLen] = '\0';
-        std::cout << "[ECHO] " << buf;
+
+        PacketHeader hdr = deserializeHeader(hdrBuf);
+
+        // 2) 바디 수신
+        std::string body(hdr.length, '\0');
+        if (hdr.length > 0 && !recvAll(sock, body.data(), hdr.length))
+        {
+            if (gRunning)
+                std::cout << "\n[CLIENT] Server closed connection.\n";
+            gRunning = false;
+            break;
+        }
+
+        // 3) 타입별 출력
+        switch (static_cast<PacketType>(hdr.type))
+        {
+        case PacketType::CHAT:
+            std::cout << "\n[MSG] " << body << "\n> Input Message :  ";
+            break;
+        case PacketType::LEAVE:
+            std::cout << "\n[LEAVE] " << body << "\n> Input Message :  ";
+            break;
+        case PacketType::ERR:
+            std::cout << "\n[ERROR] " << body << "\n";
+            gRunning = false;
+            break;
+        default:
+            break;
+        }
     }
 }
 
 int main()
 {
-    // WSAStartup - Winsock 초기화
+    // WSAStartup
     WSADATA wsaData;
     if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0)
     {
@@ -48,7 +81,7 @@ int main()
         return 1;
     }
 
-    // socket() - TCP 소켓 생성
+    // socket()
     SOCKET sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (sock == INVALID_SOCKET)
     {
@@ -58,8 +91,6 @@ int main()
     }
 
     // connect()
-    //    3-way handshake를 통해 서버와 TCP 연결을 맺는다.
-    //    연결이 완료되기 전까지 이 호출에서 블로킹.
     sockaddr_in serverAddr{};
     serverAddr.sin_family = AF_INET;
     serverAddr.sin_port   = htons(static_cast<u_short>(PORT));
@@ -73,23 +104,54 @@ int main()
         return 1;
     }
     std::cout << "[CLIENT] Connected to " << SERVER_IP << ":" << PORT << "\n";
-    std::cout << "[CLIENT] Type a message and press Enter. Type 'quit' to exit.\n\n";
 
-    // recv를 별도 스레드로 분리
-    //    메인 스레드는 send만 담당 → send 후 즉시 다음 입력 대기 가능
-    //    recv 스레드는 서버에서 오는 메세지를 계속 수신해 출력
+    // ── [1] 닉네임 입력 + JOIN 전송 ──────────────────────────────────────
+    std::string nickname;
+    while (true)
+    {
+        std::cout << "Enter nickname (max " << MAX_NICKNAME_LEN << " chars): ";
+        if (!std::getline(std::cin, nickname))
+        {
+            closesocket(sock);
+            WSACleanup();
+            return 0;
+        }
+
+        if (nickname.empty())
+        {
+            std::cout << "[CLIENT] Nickname cannot be empty.\n";
+            continue;
+        }
+        if (static_cast<int>(nickname.size()) > MAX_NICKNAME_LEN)
+        {
+            std::cout << "[CLIENT] Nickname too long (max " << MAX_NICKNAME_LEN << ").\n";
+            continue;
+        }
+        break;
+    }
+
+    // JOIN 패킷 전송
+    auto joinPkt = serialize(PacketType::JOIN, nickname);
+    send(sock, joinPkt.data(), static_cast<int>(joinPkt.size()), 0);
+
+    // ── [2] recv 스레드 시작 ─────────────────────────────────────────────
+    // 메인 스레드는 send 전담, recv 스레드는 수신 전담.
+    // JOIN 결과(ERROR 포함)도 recv 스레드에서 처리된다.
     std::thread t(recvLoop, sock);
     t.detach();
 
-    // 입력 -> send 루프
-    //    표준 입력에서 한 줄을 읽어 서버로 전송.
-    //    recv는 별도 스레드가 처리하므로 이 루프는 블로킹 없이 반복된다.
+    std::cout << "[CLIENT] Joined as '" << nickname << "'. Type a message and press Enter. Type 'quit' to exit.\n\n";
+
+    // ── [3] 채팅 send 루프 ───────────────────────────────────────────────
     std::string line;
     while (gRunning)
     {
         std::cout << "> Input Message :  ";
         if (!std::getline(std::cin, line))
-            return 0;  // EOF (Ctrl+Z)
+            break;  // EOF (Ctrl+Z)
+
+        if (!gRunning)
+            break;  // recv 스레드가 ERROR 등으로 종료한 경우
 
         if (line == "quit")
             break;
@@ -97,12 +159,12 @@ int main()
         if (line.empty())
             continue;
 
-        // 개행 문자를 포함해 전송 (서버 출력 형식 맞춤)
-        line += "\n";
-        send(sock, line.c_str(), static_cast<int>(line.size()), 0);
+        auto chatPkt = serialize(PacketType::CHAT, line);
+        send(sock, chatPkt.data(), static_cast<int>(chatPkt.size()), 0);
     }
 
     // 정리
+    gRunning = false;
     closesocket(sock);
     WSACleanup();
     std::cout << "[CLIENT] Disconnected.\n";
